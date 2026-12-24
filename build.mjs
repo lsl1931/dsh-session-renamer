@@ -1,4 +1,4 @@
-// Build dsh-session-namer (zero-dependency):
+// Build dsh-session-renamer (zero-dependency):
 // - lib/index.js  (Node half, verbatim copy of src/index.js)
 // - lib/client.js (browser half wrapped in the factory-form CJS the dsh
 //   client-modules system registers: window.__ModuleLoader__.load({id,factory}))
@@ -17,7 +17,7 @@ console.log('lib/index.js written')
 
 const body = readFileSync(join(root, 'src', 'client', 'index.js'), 'utf8')
 const wrapped = `window.__ModuleLoader__.load({
-\tid: "dsh-session-namer",
+\tid: "dsh-session-renamer",
 \tfactory: (require) => {
 \t\tvar module = { exports: {} };
 \t\tvar exports = module.exports;

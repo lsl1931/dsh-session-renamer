@@ -1,4 +1,4 @@
-# dsh-session-namer
+# dsh-session-renamer
 
 DSH Web 插件：会话标题右侧加一个「总结命名」按钮 —— 用**该会话当前的模型**把整段对话
 总结成一句话，写成会话标题（顶栏和侧栏会通过官方 title 投影自动更新）。
@@ -67,17 +67,25 @@ DSH Web 插件：会话标题右侧加一个「总结命名」按钮 —— 用*
 
 ## 安装 / 卸载
 
+从 npm 安装：
+
+```bash
+dsh plugin --profile web add dsh-session-renamer
+```
+
+或用仓库自带脚本本地安装：
+
 ```powershell
-pwsh -NoProfile -File install-session-namer.ps1      # 构建 + 复制进 profile + 注册 bundle
-pwsh -NoProfile -File install-session-namer.ps1 -Check
-pwsh -NoProfile -File install-session-namer.ps1 -Remove
+pwsh -NoProfile -File install-session-renamer.ps1      # 构建 + 复制进 profile + 注册 bundle
+pwsh -NoProfile -File install-session-renamer.ps1 -Check
+pwsh -NoProfile -File install-session-renamer.ps1 -Remove
 ```
 
 profile 会自动解析：`-Profile` 显式指定 > 已经装了本插件的 profile > 唯一的 profile；
 都确定不了就报错并列出候选，不再默认写死 `web`。本机只有一个 `desktop` profile：
 
 ```powershell
-pwsh -NoProfile -File install-session-namer.ps1 -Profile desktop
+pwsh -NoProfile -File install-session-renamer.ps1 -Profile desktop
 ```
 
 安装后需要**重启 `dsh web`**（或重开 DSH 应用）才会加载。

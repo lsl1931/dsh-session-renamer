@@ -1,5 +1,5 @@
 {
-  "name": "dsh-session-namer",
+  "name": "dsh-session-renamer",
   "version": "0.1.6",
   "description": "DSH web plugin: one-click \"summarize this session and rename it\" button in the session header.",
   "type": "module",
@@ -8,7 +8,8 @@
     "lib",
     "locale",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": "./lib/index.js",
@@ -37,11 +38,11 @@
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/lsl1931/dsh-session-namer.git"
+    "url": "git+https://github.com/lsl1931/dsh-session-renamer.git"
   },
-  "homepage": "https://github.com/lsl1931/dsh-session-namer#readme",
+  "homepage": "https://github.com/lsl1931/dsh-session-renamer#readme",
   "bugs": {
-    "url": "https://github.com/lsl1931/dsh-session-namer/issues"
+    "url": "https://github.com/lsl1931/dsh-session-renamer/issues"
   },
   "publishConfig": {
     "access": "public",
