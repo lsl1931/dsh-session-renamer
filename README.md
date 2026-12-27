@@ -1,7 +1,9 @@
 # dsh-session-renamer
 
-DSH Web 插件：会话标题右侧加一个「总结命名」按钮 —— 用**该会话当前的模型**把整段对话
-总结成一句话，写成会话标题（顶栏和侧栏会通过官方 title 投影自动更新）。
+DSH Web 插件（DSH 0.4+）：会话标题右侧加一个「总结命名」按钮 —— 用 DSH 的**会话标题模型**
+把整段对话总结成一句话，写成会话标题（顶栏和侧栏会通过官方 title 投影自动更新）。
+用哪个模型由 profile 的 `auxiliary-model-session-title` 行决定：默认 `auxiliary` 用共享辅助模型，
+设为 `primary` 时跟随该会话当前使用的模型。
 
 ## 它做了什么
 
@@ -25,8 +27,9 @@ DSH Web 插件：会话标题右侧加一个「总结命名」按钮 —— 用*
     **首条（交代意图）+ 最近若干条 + 中段等距采样最多 3 条**（只留首尾会让长会话的主题演化全丢），
     另外带上**当前标题**（作为稳定性锚点）、**最后一条助手回复**和**会话里用过的工具名**
     ——后两者让标题反映"最后做成了什么"，而不只是"问了什么"。
-    然后调用官方共享策略：DSH 0.2.1+ 用 `executeSessionTitleLlm()`（prompt / framing / 推理档位由
-    本插件提供），旧版 DSH 用 `generateSessionTitleWithLlm()`；最后用 `ctx.sessionTitle.rename()` 落标题。
+    然后调用官方共享策略：启动时用 `bindSessionTitleModel()` 取得官方「会话标题」模型槽，
+    每次命名把 `slot` 连同 prompt / framing 传给 `executeSessionTitleLlm()`（模型与推理档位由槽决定）；
+    最后用 `ctx.sessionTitle.rename()` 落标题。
   - **稳定性**：有当前标题时，提示词会要求"仍准确就原样返回"，只有主题实质变化才换名。
     所以反复点不会因为最近一句"继续"就把标题改掉；当前标题来自 fallback（截断的首条提问）时
     不作为锚点。
@@ -37,12 +40,14 @@ DSH Web 插件：会话标题右侧加一个「总结命名」按钮 —— 用*
   - 标题长度：模型目标 **8 词 / 12 个汉字**，另有一道硬上限 **36 显示宽度**（≈18 个汉字或
     36 个 ASCII 字符，可用 `maxTitleWidth` 覆盖），超出按宽度截断。按钮上的状态文案另有
     `max-width:15em` + 省略号，免得错误信息把顶栏撑变形。
-- 模型路由：默认 `session.requestHeader().config`，即**该会话当前用的 provider/model**；
-  也可以在插件配置里写死 `provider` + `model`（两个必须同时给）。
+- 模型路由（DSH 0.4 起）：由 profile 的 `auxiliary-model-session-title` 行决定，本插件不再自己选模型。
+  默认 `model: auxiliary` 用共享辅助模型；设为 `primary` 时把 `session.requestHeader().config`
+  （该会话当前使用的 provider/model）交给官方槽作为主模型候选；也可以固定为某对 `provider` + `model`。
+  推理档位同样由官方槽按任务策略选择（标题任务默认取模型支持的最低档）。
 
 ## 配置（可选）
 
-在 profile 的 `cordis.patch.yml` 里给这个条目加 `config`：
+标题长度与预算仍可在 profile 的 `cordis.patch.yml` 里给插件条目加 `config`：
 
 ```yaml
 - id: dsh-session-namer
@@ -53,17 +58,27 @@ DSH Web 插件：会话标题右侧加一个「总结命名」按钮 —— 用*
     maxInputBytes: 60000      # 送进模型的输入上限
     maxOutputTokens: 1024     # 输出上限（含推理 token；别调得太小，见下）
     timeoutMs: 30000
-    # provider: dy
-    # model: deepseek-v4-flash
-    # fallbackProvider: dy      # 可选：会话路由失败时再试一次（两个必须成对给）
-    # fallbackModel: deepseek-v4-flash
 ```
+
+> DSH 0.4 起，`provider` / `model` / `fallbackProvider` / `fallbackModel` 不再是本插件的配置项
+> （0.4 的 `resolveSessionTitleLlmConfig()` 会直接拒绝 provider/model）。如果旧配置里还留着它们，
+> 插件激活时会给出明确的迁移报错。标题用哪个模型改由官方的 `auxiliary-model-session-title` 行决定：
+
+```yaml
+- id: auxiliary-model-session-title
+  config:
+    model: primary   # 跟随会话当前模型；默认 auxiliary 用共享辅助模型
+    # model: { provider: dy, model: deepseek-v4-flash }   # 或固定一个路由
+    # reasoningEffort: low                               # 可选：不写则由标题任务取最低档
+```
+
+> 该行的 `config` 会整行替换默认值。不写 `model` 时标题任务默认用共享辅助模型
+> （`auxiliary-model` 行）；`model: primary` 才是以前“用该会话当前模型”的行为。
 
 > `maxOutputTokens` 不是标题长度。推理型路由（如 `deepseek-v4.1-flash`）即使把推理档
 > 设成 `off`，也会先吐 100~160 个 thinking token；预算给 160 时经常被思考全吃光，
 > 返回 `finish=length` 且正文为空，标题就拿不到。标题实际只花 ~150 token，预算给大
-> 只是上限，不增加成本。兜底路由**默认不启用**：没配 `DEEPSEEK_API_KEY` 的机器上，
-> 硬塞一条 `deepseek-official` 只会用"没有 API key"的错误盖掉会话路由的真实错误。
+> 只是上限，不增加成本。
 
 ## 安装 / 卸载
 
@@ -101,22 +116,24 @@ node selftest-session-namer.mjs --installed   # 额外把构建产物与 profile
 
 `lib/index.js` 顶层 import 的 `@deepseek-ai/dsh-session-title-llm` 由宿主的 Loader 在运行时
 解析，普通 node 进程解析不到，所以自检用 `selftest/stub-framework.mjs` 挂了一个解析桩——
-桩只在自检里生效，不进入运行时。桩**镜像新版 DSH 的真实契约**（严格的
-`resolveSessionTitleLlmConfig` + `executeSessionTitleLlm`），路由测试桩只提供
+桩只在自检里生效，不进入运行时。桩**镜像 DSH 0.4.0-rc.1 的真实契约**（严格的
+`resolveSessionTitleLlmConfig`：拒绝 provider/model；`executeSessionTitleLlm`：要求
+`prepared.slot`，且不再接受 `selectReasoningEffort`），路由测试桩只提供
 `connection.fetch.register`、不提供 `webServer` 和已移除的 `requestRejection`；
 所以退回旧写法会在自检里立刻失败。官方配置校验（`resolveSessionTitleLlmConfig`）在解析不到
-官方包时会 SKIP 而不是失败。
+官方包时会 SKIP 而不是失败；用 DSH 自带的 Electron 运行时跑自检时能解析到真实包，会真正执行校验。
 
 ## 已知边界
 
 - **小输出预算会吃掉标题**：见配置一节的说明。模型把 `maxOutputTokens` 全花在
-  thinking 上时，官方策略会以 `max-tokens` 结束、正文为空；现在默认 1024，并且
-  失败信息会把每一次尝试（`session: …` / `fallback: …`）都带上，不再只报最后一条。
-- **DSH 版本契约**：标题策略继续适配新旧两代（DSH 0.2.1 起
-  `generateSessionTitleWithLlm()` 换成 `executeSessionTitleLlm()`，
-  `resolveSessionTitleLlmConfig()` 只接受执行控制字段）。路由部分则必须使用支持
-  `ctx.connection.fetch.register()` 的 DSH（本版在运行中的 **DSH 0.3.0-rc.2/rc.3** 上验证）；
-  旧 DSH 没有这个方法时会在加载时给出明确错误，不再表现成点击后只有 `HTTP 400`。
+  thinking 上时，官方策略会以 `max-tokens` 结束、正文为空，命名失败并显示原因。
+- **DSH 版本契约**：本版面向 **DSH 0.4+**（`package.json` 的 `engines.dsh` 为 `^0.4.0-rc.1`，
+  在运行中的 **DSH 0.4.0-rc.1** 上验证）。DSH 0.4 把标题模型移入辅助模型设置：
+  `resolveSessionTitleLlmConfig()` 只接受 `maxInputBytes` / `maxOutputTokens` / `timeoutMs`；
+  `executeSessionTitleLlm()` 要求 `prepared.slot`（由 `bindSessionTitleModel()` 取得），
+  `prepared.slot.resolve(会话路由, signal)` 决定实际模型与推理档位；旧的
+  `generateSessionTitleWithLlm()` 与 `selectReasoningEffort` 已不再使用。路由部分要求
+  `ctx.connection.fetch.register()`；旧 DSH 没有这个方法时会在加载时给出明确错误。
   桌面端和 Web 端的 `/api` 路由由宿主统一转发并先做准入检查，插件不在 handler 内重复鉴权。
   如果宿主半在 ESM link 阶段失败（例如新版本删了一个导出），Loader 不会创建 fiber，
   client half 也就不会进 boot graph —— 表现是插件页组件显示「未运行」、顶栏按钮消失。

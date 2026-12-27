@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-renamer",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "description": "DSH web plugin: one-click \"summarize this session and rename it\" button in the session header.",
   "type": "module",
   "main": "lib/index.js",
@@ -33,7 +33,8 @@
     "build": "node build.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": "^0.4.0-rc.1"
   },
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

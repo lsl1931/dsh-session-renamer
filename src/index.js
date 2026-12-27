@@ -13,24 +13,24 @@
 // 为什么不是一次 POST 等到结果：总结要 1~5 秒，而这条链路会在长响应返回途中被切断
 // （客户端报 "Response incomplete: length"）。把响应压成"立刻 + 只带 jobId"就没有这个窗口了。
 //
-// 总结本身复用官方策略 @deepseek-ai/dsh-session-title-llm：prompt、输入 framing、
-// 字节/输出 token 上限、超时、以及"跟随该会话当前模型路由"都由它决定。
+// 总结本身复用官方策略 @deepseek-ai/dsh-session-title-llm：prompt 与输入 framing
+// 由本插件提供；字节/输出 token 上限、超时、模型选择与推理档位由官方共享策略负责。
+// DSH 0.4 起标题请求必须携带 bindSessionTitleModel() 绑定的模型槽（slot），模型不再
+// 由插件直传 provider/model。这三个导出在 0.4.0-rc.1 上均存在；package.json 的
+// engines.dsh 声明只接受 ^0.4.0-rc.1。
 import { randomUUID } from 'node:crypto'
-// DSH 0.2.1 把共享策略从 generateSessionTitleWithLlm() 换成了 executeSessionTitleLlm()，
-// 旧导出被删除。静态具名导入会让整个宿主半在 ESM link 阶段就抛
-// "does not provide an export named 'generateSessionTitleWithLlm'"：Loader 因此不创建
-// fiber，client half 也不会被组装进 boot graph —— 表现就是插件页「未运行」、按钮消失。
-// 这里用命名空间导入 + 运行时分支：新版走新 API，旧版 DSH 仍能走旧 API。
-import * as titleLlm from '@deepseek-ai/dsh-session-title-llm'
-
-const { resolveSessionTitleLlmConfig } = titleLlm
-/** DSH >= 0.2.1 的共享策略：prompt / framing / 推理档位由调用方提供。 */
-const MODERN_TITLE_LLM = typeof titleLlm.executeSessionTitleLlm === 'function'
+import {
+  bindSessionTitleModel,
+  executeSessionTitleLlm,
+  resolveSessionTitleLlmConfig,
+} from '@deepseek-ai/dsh-session-title-llm'
 
 const name = 'dsh-session-renamer'
 const ROUTE = '/api/dsh-session-namer/name'
 const inject = ['sessionTitle', 'llm', 'sessions', 'connection']
 const MAX_REQUEST_BODY_BYTES = 65536
+/** DSH 0.4 起标题模型由 auxiliary-model-session-title 设置决定，这些旧插件配置会被明确拒绝。 */
+const REMOVED_ROUTE_KEYS = ['provider', 'model', 'fallbackProvider', 'fallbackModel']
 
 /** 默认预算：够覆盖整段对话；标题刻意短，免得顶栏和侧栏被名字撑爆。 */
 const DEFAULTS = {
@@ -97,7 +97,7 @@ function shortTitle(raw, maxWidth = TITLE_MAX_WIDTH) {
 }
 
 /**
- * 新版共享策略的系统提示词：英文指令 + 可选的"保持当前标题"稳定性规则
+ * 共享策略的系统提示词：英文指令 + 可选的"保持当前标题"稳定性规则
  * （与官方 all-prompts provider 同款措辞）。
  * @param tuning - 标题长度目标。
  * @param hasCurrentTitle - 是否把当前标题作为锚点传给模型。
@@ -132,7 +132,7 @@ function frameMessages(payload) {
 }
 
 /**
- * 新版响应 -> 标题行：官方 provider 的规则是取第一条非空行（模型常把标题放第一行，
+ * 共享策略响应 -> 标题行：官方 provider 的规则是取第一条非空行（模型常把标题放第一行，
  * 后面跟着解释）。Markdown 记号由 shortTitle 统一剥掉。
  * @param response - executeSessionTitleLlm() 的结果。
  * @returns 标题行，可能为空串。
@@ -340,73 +340,52 @@ function jsonResponse(status, payload) {
 }
 
 /**
- * DSH >= 0.2.1：调用共享策略的新入口，自己提供 system / framing / 推理档位。
+ * DSH >= 0.4：通过官方“会话标题”模型槽调用共享策略。
+ * 模型与推理档位由 bindSessionTitleModel() 返回的 slot 决定；本函数只提供
+ * system / input / messageSeqs，并把会话当前路由作为 slot 的 primary 候选。
  * @param ctx - 暴露 llm 的上下文。
- * @param resolved - 已校验的执行控制（maxInputBytes / maxOutputTokens / timeoutMs / 可选路由）。
+ * @param resolved - 已校验的执行控制（maxInputBytes / maxOutputTokens / timeoutMs）。
  * @param tuning - 标题长度目标（只影响提示词）。
+ * @param slot - bindSessionTitleModel() 返回的标题模型槽。
  * @param session - 目标会话。
- * @param route - 本次尝试的路由，undefined 表示用 resolved 里写死的 provider/model。
+ * @param route - 会话当前路由（provider/model），仅作为槽的 primary 候选。
  * @param selected - 送进模型的 {seq, text} 子集。
  * @param signal - 取消信号。
  * @param currentTitle - 当前标题（作为稳定性锚点；undefined 表示没有可信锚点）。
  * @param digest - 助手侧摘要 {lastAssistantText, tools}。
  * @returns 收窄后的标题。
  */
-async function modernTitle(ctx, resolved, tuning, session, route, selected, signal, currentTitle, digest) {
+async function modernTitle(ctx, resolved, tuning, slot, session, route, selected, signal, currentTitle, digest) {
   const payload = {
     ...(currentTitle === undefined ? {} : { currentTitle }),
     humanMessages: selected,
     ...(digest.lastAssistantText === '' ? {} : { lastAssistantReply: digest.lastAssistantText }),
     ...(digest.tools.length === 0 ? {} : { toolsUsed: digest.tools }),
   }
-  const response = await titleLlm.executeSessionTitleLlm(
+  const response = await executeSessionTitleLlm(
     ctx,
     resolved,
     { session, ...(route === undefined ? {} : { route }), signal },
     name,
     {
+      slot,
       system: systemPrompt(tuning, currentTitle !== undefined),
       input: frameMessages(payload),
       messageSeqs: selected.map((message) => message.seq),
-      // 官方 provider 的选择：标题任务用模型支持的最低推理档。
-      selectReasoningEffort: (model) => model.reasoning?.efforts[0]?.id,
     },
   )
   return shortTitle(titleFromResponse(response), tuning.maxTitleWidth)
 }
 
 /**
- * 旧版 DSH（< 0.2.1）：沿用 generateSessionTitleWithLlm()，prompt 与 framing 由它负责。
- * @param ctx - 暴露 llm 的上下文。
- * @param resolved - 旧版策略配置（含 targetWords / targetCjkCharacters）。
- * @param session - 目标会话。
- * @param route - 本次尝试的路由。
- * @param messages - 全部人类消息（旧 API 的 request.messages）。
- * @param selected - 送进模型的字节预算内子集。
- * @param signal - 取消信号。
- * @param tuning - 标题长度目标（只用 maxTitleWidth）。
- * @returns 收窄后的标题。
- */
-async function legacyTitle(ctx, resolved, session, route, messages, selected, signal, tuning) {
-  const result = await titleLlm.generateSessionTitleWithLlm(
-    ctx,
-    resolved,
-    { session, messages, ...(route === undefined ? {} : { route }), signal },
-    selected,
-    name,
-  )
-  return shortTitle(result.title, tuning.maxTitleWidth)
-}
-
-/**
  * 后台跑一次总结并改名，结果写进 job。
  * @param ctx - 暴露 llm / sessionTitle 的上下文。
- * @param policy - { resolved, tuning }：已校验的官方策略配置 + 标题长度目标。
+ * @param policy - { resolved, tuning, slot }：已校验的官方策略配置、标题长度目标与标题模型槽。
  * @param session - 目标会话（调用方已确认活着且有内容）。
  * @param job - 结果槽 {status, title?, error?}。
  */
-async function summarize(ctx, policy, session, job, fallback) {
-  const { resolved, tuning } = policy
+async function summarize(ctx, policy, session, job) {
+  const { resolved, tuning, slot } = policy
   const controller = new AbortController()
   const safety = setTimeout(
     () => controller.abort(new Error('summarize timed out')),
@@ -414,47 +393,26 @@ async function summarize(ctx, policy, session, job, fallback) {
   )
   try {
     const messages = humanMessagesOf(session)
-    // 新版载荷还要带当前标题和助手摘要，先给它们留出字节。
-    const selected = fitMessages(messages, resolved.maxInputBytes - (MODERN_TITLE_LLM ? EXTRAS_RESERVE_BYTES : 0))
-    const digest = MODERN_TITLE_LLM ? assistantDigestOf(session) : { lastAssistantText: '', tools: [] }
+    // 载荷还要带当前标题和助手摘要，先给它们留出字节。
+    const selected = fitMessages(messages, resolved.maxInputBytes - EXTRAS_RESERVE_BYTES)
+    const digest = assistantDigestOf(session)
     // 当前标题作为稳定性锚点：没有锚点时每次点按钮都会按最近消息改名。
     // fallback 来源（截断的首条提问）不算可信标题，不用它锚定。
     const snapshot = typeof ctx.sessionTitle.get === 'function' ? ctx.sessionTitle.get(session) : undefined
     const currentTitle = snapshot !== undefined && snapshot.source?.kind !== 'fallback' ? snapshot.title : undefined
-    const sessionRoute = session.requestHeader()?.config
-    // 优先用会话当前路由；它失败（如 Ark 流式 "Response incomplete"）且配了兜底路由时，
-    // 用兜底路由再试一次。
-    const attempts = [
-      { route: sessionRoute, label: 'session' },
-      ...(fallback !== undefined &&
-      sessionRoute !== undefined &&
-      (sessionRoute.provider !== fallback.provider || sessionRoute.model !== fallback.model)
-        ? [{ route: fallback, label: 'fallback' }]
-        : []),
-    ]
-    const failures = []
-    for (const attempt of attempts) {
-      try {
-        const title = MODERN_TITLE_LLM
-          ? await modernTitle(ctx, resolved, tuning, session, attempt.route, selected, controller.signal, currentTitle, digest)
-          : await legacyTitle(ctx, resolved, session, attempt.route, messages, selected, controller.signal, tuning)
-        ctx.sessionTitle.rename(session, title)
-        job.status = 'done'
-        job.title = title
-        job.usedRoute = attempt.label
-        ctx.logger.info(`dsh-session-namer: "${session.id}" renamed to "${title}" (route: ${attempt.label})`)
-        return
-      } catch (error) {
-        // 每次都记下来：只报最后一次会拿"兜底路由没 key"盖掉真正的失败原因。
-        failures.push(`${attempt.label}: ${String(error?.message ?? error)}`)
-        ctx.logger.warn(`dsh-session-namer: attempt "${attempt.label}" failed: ${String(error?.message ?? error)}`)
-      }
-    }
-    throw new Error(failures.length > 0 ? failures.join('；') : 'no attempt ran')
+    const config = session.requestHeader()?.config
+    // 会话当前路由只作为官方槽的 primary 候选：槽默认选共享辅助模型，只有任务设为
+    // primary（或 automatic 找不到候选）时才会真正落到这个路由上。
+    const route = config === undefined ? undefined : { provider: config.provider, model: config.model }
+    const title = await modernTitle(ctx, resolved, tuning, slot, session, route, selected, controller.signal, currentTitle, digest)
+    ctx.sessionTitle.rename(session, title)
+    job.status = 'done'
+    job.title = title
+    ctx.logger.info(`dsh-session-renamer: "${session.id}" renamed to "${title}"`)
   } catch (error) {
     job.status = 'error'
     job.error = String(error?.message ?? error)
-    ctx.logger.warn(`dsh-session-namer: naming "${session.id}" failed: ${job.error}`)
+    ctx.logger.warn(`dsh-session-renamer: naming "${session.id}" failed: ${job.error}`)
   } finally {
     clearTimeout(safety)
   }
@@ -463,44 +421,43 @@ async function summarize(ctx, policy, session, job, fallback) {
 /**
  * 挂载总结命名路由。
  * @param ctx - 暴露 connection.fetch / sessionTitle / llm / sessions 的上下文。
- * @param config - 可选的模型与预算覆盖；不给 provider/model 就跟随会话当前路由。
+ * @param config - 可选的标题长度与预算覆盖；模型由官方 auxiliary-model-session-title 设置决定。
  */
 function apply(ctx, config) {
-  // 标题长度目标是本插件的提示词参数；0.2.1 的 resolveSessionTitleLlmConfig 只接受
-  // 执行控制字段（maxInputBytes / maxOutputTokens / timeoutMs / provider / model），
-  // 多传一个 key 就会抛 "unknown config key"。旧版则把两项也放在同一个对象里。
+  // 标题长度目标是本插件的提示词参数；resolveSessionTitleLlmConfig 只接受执行控制字段
+  // （maxInputBytes / maxOutputTokens / timeoutMs），多传一个 key 就会抛 "unknown config key"。
   const tuning = {
     targetWords: config?.targetWords ?? DEFAULTS.targetWords,
     targetCjkCharacters: config?.targetCjkCharacters ?? DEFAULTS.targetCjkCharacters,
     maxTitleWidth: config?.maxTitleWidth ?? DEFAULTS.maxTitleWidth,
   }
   for (const [key, value] of Object.entries(tuning)) {
-    if (!Number.isInteger(value) || value <= 0) throw new Error(`dsh-session-namer: ${key} must be a positive integer`)
+    if (!Number.isInteger(value) || value <= 0) throw new Error(`dsh-session-renamer: ${key} must be a positive integer`)
+  }
+  // DSH 0.4 把标题模型固定到官方“会话标题”辅助模型设置里，resolveSessionTitleLlmConfig()
+  // 对 provider/model 直接报错。旧的插件级路由配置不能悄悄失效，这里给出明确的迁移提示。
+  const removed = REMOVED_ROUTE_KEYS.filter((key) => config?.[key] !== undefined)
+  if (removed.length > 0) {
+    throw new Error(
+      `dsh-session-renamer: config ${removed.join(', ')} is not supported on DSH 0.4+; ` +
+        'set the title model on the auxiliary-model-session-title row in the profile cordis.patch.yml instead (see README)',
+    )
   }
   const controls = {
     maxInputBytes: config?.maxInputBytes ?? DEFAULTS.maxInputBytes,
     maxOutputTokens: config?.maxOutputTokens ?? DEFAULTS.maxOutputTokens,
     timeoutMs: config?.timeoutMs ?? DEFAULTS.timeoutMs,
-    ...(config?.provider === undefined ? {} : { provider: config.provider }),
-    ...(config?.model === undefined ? {} : { model: config.model }),
   }
-  const resolved = MODERN_TITLE_LLM
-    ? resolveSessionTitleLlmConfig(controls)
-    : resolveSessionTitleLlmConfig({ ...tuning, ...controls })
-
-  // 兜底路由只在显式配置时启用：默认塞一条 deepseek-official 会让没配
-  // DEEPSEEK_API_KEY 的机器每次都多打一次注定失败的路由，并用它的错误盖掉
-  // 会话路由的真实错误。
-  const fallback =
-    config?.fallbackProvider !== undefined && config?.fallbackModel !== undefined
-      ? { provider: config.fallbackProvider, model: config.fallbackModel }
-      : undefined
+  const resolved = resolveSessionTitleLlmConfig(controls)
+  // DSH 0.4 起标题请求必须经过官方“会话标题”辅助模型槽；声明一次，生命周期跟随本插件。
+  // 传 'builtin'：本插件不是标题提供方，不往自己的插件设置页额外声明一个标题任务控件。
+  const slot = bindSessionTitleModel(ctx, 'builtin')
 
   /** jobId -> 结果槽。只活在进程内，结果也只给点按钮的那个客户端看。 */
   const jobs = new Map()
 
   if (typeof ctx.connection?.fetch?.register !== 'function') {
-    throw new Error('dsh-session-namer: this DSH version does not provide ctx.connection.fetch routes')
+    throw new Error('dsh-session-renamer: this DSH version does not provide ctx.connection.fetch routes')
   }
 
   ctx.effect(
@@ -556,7 +513,7 @@ function apply(ctx, config) {
           const job = { status: 'running', createdAt: now, sessionId }
           jobs.set(jobId, job)
           // 不等它：长响应会在回程被切断，所以先把 jobId 交回客户端，由客户端轮询。
-          void summarize(ctx, { resolved, tuning }, session, job, fallback)
+          void summarize(ctx, { resolved, tuning, slot }, session, job)
           return jsonResponse(202, { ok: true, jobId })
         },
       }),
@@ -575,7 +532,7 @@ export const __test = {
   systemPrompt,
   frameMessages,
   titleFromResponse,
-  MODERN_TITLE_LLM,
+  REMOVED_ROUTE_KEYS,
   DEFAULTS,
   ROUTE,
   TITLE_MAX_WIDTH,

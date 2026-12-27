@@ -1,4 +1,4 @@
-// dsh-session-namer 离线自检（零依赖、不需要 profile、不需要运行中的宿主）：
+// dsh-session-renamer 离线自检（零依赖、不需要 profile、不需要运行中的宿主）：
 // 1) 纯逻辑：人类消息采集、字节预算裁剪、标题收窄；
 // 2) 路由流程：POST 立刻发 jobId -> GET 轮询，含信任围栏；
 // 3) 浏览器 half：错误文案映射与顶栏宽度上限；
@@ -163,7 +163,9 @@ if (!spreadSeqs.some((seq) => seq > 0 && seq < 59)) fail('长会话应至少采�
 // ---- 4) 默认配置过官方校验（仅当本进程能解析到官方包时才跑）
 if (ROUTE !== '/api/dsh-session-namer/name') fail('路由不符（必须走宿主鉴权的共享 /api 通道）: ' + ROUTE)
 let officialEntry = null
-for (const base of [target, join(here, 'package.json')]) {
+const officialAnchors = [target, join(here, 'package.json')]
+if ((process.env.DSH_INSTALL_DIR ?? '') !== '') officialAnchors.push(join(process.env.DSH_INSTALL_DIR, 'package.json'))
+for (const base of officialAnchors) {
 	try {
 		officialEntry = createRequire(base).resolve('@deepseek-ai/dsh-session-title-llm')
 		break
@@ -174,26 +176,32 @@ for (const base of [target, join(here, 'package.json')]) {
 if (officialEntry === null) {
 	skip('本进程解析不到 @deepseek-ai/dsh-session-title-llm（由宿主在运行时解析），跳过官方配置校验')
 } else {
-	const { resolveSessionTitleLlmConfig } = await import(pathToFileURL(officialEntry).href)
-	// 0.2.1 的执行控制只认 maxInputBytes / maxOutputTokens / timeoutMs / provider / model；
-	// 标题长度目标属于提示词参数，不能再塞进这里（会抛 unknown config key）。
+	const official = await import(pathToFileURL(officialEntry).href)
+	for (const name of ['bindSessionTitleModel', 'executeSessionTitleLlm', 'resolveSessionTitleLlmConfig']) {
+		if (typeof official[name] !== 'function') fail(`官方包缺少 ${name}，不是 0.4 契约`)
+	}
+	// DSH 0.4 的执行控制只认 maxInputBytes / maxOutputTokens / timeoutMs；
+	// 标题长度目标属于提示词参数，provider/model 已移到 auxiliary-model-session-title。
 	const controls = {
 		maxInputBytes: DEFAULTS.maxInputBytes,
 		maxOutputTokens: DEFAULTS.maxOutputTokens,
 		timeoutMs: DEFAULTS.timeoutMs,
 	}
 	try {
-		resolveSessionTitleLlmConfig(controls)
+		official.resolveSessionTitleLlmConfig(controls)
 	} catch (error) {
 		fail('默认执行控制没通过官方校验: ' + String(error?.message ?? error))
 	}
-	let paired = false
+	let moved = null
 	try {
-		resolveSessionTitleLlmConfig({ ...controls, provider: 'dy' })
-	} catch {
-		paired = true
+		official.resolveSessionTitleLlmConfig({ ...controls, provider: 'dy', model: 'deepseek-v4-flash' })
+	} catch (error) {
+		moved = error
 	}
-	if (!paired) fail('只给 provider 不给 model 时官方校验应当报错')
+	if (moved === null) fail('0.4 的官方校验应拒绝 provider/model（它们应属于 auxiliary-model-session-title 行）')
+	if (moved.code !== undefined && moved.code !== 'SESSION_TITLE_INVALID_CONFIG') {
+		fail('拒绝 provider/model 的错误码不符: ' + String(moved.code))
+	}
 }
 
 // ---- 5) 标题收窄（显示宽度：CJK 记 2）
@@ -248,6 +256,12 @@ const fakeCtx = {
 	logger: { info: () => {}, warn: () => {} },
 }
 module.apply(fakeCtx)
+if (fakeCtx.llm.__stubBindings?.length !== 1) {
+	fail('apply 应调用 bindSessionTitleModel 一次，实际 ' + fakeCtx.llm.__stubBindings?.length)
+}
+if (fakeCtx.llm.__stubBindings[0].page !== 'builtin') {
+	fail("bindSessionTitleModel 应传 'builtin'（本插件不是标题提供方）: " + fakeCtx.llm.__stubBindings[0].page)
+}
 if (registry.routes.size !== 1) fail('apply 应恰好注册一条 Fetch 路由，实际 ' + registry.routes.size)
 const route = registry.routes.get(ROUTE)
 if (route === undefined) fail('apply 没有注册 ' + ROUTE)
@@ -310,9 +324,8 @@ if (Object.keys(route).some((key) => /auth|anonymous|reject/i.test(key))) {
 	fail('connection.fetch 路由应由宿主统一准入，不应自行声明 auth 或拒绝逻辑')
 }
 
-// ---- 6c) DSH >= 0.2.1 的共享策略：executeSessionTitleLlm 全流程
-const { titleFromResponse, frameMessages, systemPrompt, MODERN_TITLE_LLM } = module.__test
-if (MODERN_TITLE_LLM !== true) fail('桩导出 executeSessionTitleLlm 时应识别为新版共享策略')
+// ---- 6c) DSH >= 0.4 的共享策略：bindSessionTitleModel + executeSessionTitleLlm 全流程
+const { titleFromResponse, frameMessages, systemPrompt } = module.__test
 if (titleFromResponse({ blocks: [{ type: 'text', text: '**新标题**\n第二行解释' }], finish: { kind: 'stop' } }) !== '**新标题**') {
 	fail('新版响应应取第一条非空行')
 }
@@ -377,7 +390,7 @@ const modernCtx = {
 					{ type: 'text', text: '第二行解释' },
 				],
 				finish: { kind: 'stop' },
-				model: input.request.route,
+				model: input.selection.route,
 			}
 		},
 	},
@@ -406,7 +419,14 @@ if (modernRenames.length !== 1 || modernRenames[0] !== '新版标题') {
 	fail('新版路径应调用 sessionTitle.rename 一次且标题正确，实际 ' + JSON.stringify(modernRenames))
 }
 if (captured === null) fail('新版共享策略没有被调用')
-if (captured.titleProvider !== 'dsh-session-namer') fail('titleProvider 身份不符: ' + captured.titleProvider)
+if (captured.titleProvider !== 'dsh-session-renamer') fail('titleProvider 身份不符: ' + captured.titleProvider)
+const modernBinding = modernCtx.llm.__stubBindings?.[0]
+if (modernBinding === undefined || captured.prepared.slot !== modernBinding.slot) {
+	fail('0.4 契约：prepared.slot 必须是 bindSessionTitleModel() 返回的同一个槽')
+}
+if (captured.selection?.route?.provider !== 'tx' || captured.selection.route.model !== 'deepseek-v4.1-flash') {
+	fail('slot.resolve 应收到会话当前路由作为 primary 候选: ' + JSON.stringify(captured.selection?.route))
+}
 if (!Array.isArray(captured.prepared.messageSeqs) || captured.prepared.messageSeqs.join(',') !== '1,2') {
 	fail('messageSeqs 应来自选中的消息: ' + JSON.stringify(captured.prepared.messageSeqs))
 }
@@ -422,14 +442,19 @@ if (JSON.stringify(payload.toolsUsed) !== JSON.stringify(['bash', 'read'])) {
 	fail('载荷应带上工具名: ' + JSON.stringify(payload.toolsUsed))
 }
 if (!captured.prepared.system.includes('exactly unchanged')) fail('有锚点时系统提示词应包含稳定性规则')
-if (captured.prepared.selectReasoningEffort({ reasoning: { efforts: [{ id: 'off' }] } }) !== 'off') {
-	fail('推理档位应取模型支持的最低档')
+if ('selectReasoningEffort' in captured.prepared) {
+	fail('0.4 已移除 selectReasoningEffort，推理档位由官方槽决定')
 }
 if (captured.config.targetWords !== undefined || captured.config.targetCjkCharacters !== undefined) {
-	fail('执行控制里不应混入标题长度目标（0.2.1 会抛 unknown config key）')
+	fail('执行控制里不应混入标题长度目标（官方会抛 unknown config key）')
+}
+for (const key of ['provider', 'model']) {
+	if (key in captured.config) fail('执行控制里不应再带 ' + key + '（0.4 会抛 SESSION_TITLE_INVALID_CONFIG）')
 }
 if (captured.request.signal === undefined) fail('必须把取消信号传给共享策略')
-if (captured.request.route.provider !== 'tx') fail('应跟随会话当前路由: ' + JSON.stringify(captured.request.route))
+if (captured.request.route.provider !== 'tx' || captured.request.route.model !== 'deepseek-v4.1-flash') {
+	fail('request.route 应是会话当前路由（provider/model）: ' + JSON.stringify(captured.request.route))
+}
 
 // ---- 6d) 失败路径：默认不再兜底到 deepseek-official；错误要带出每次尝试
 const failSession = {
@@ -469,7 +494,7 @@ for (let attempt = 0; attempt < 50; attempt += 1) {
 	await new Promise((resolve) => setTimeout(resolve, 20))
 }
 if (failResult?.status !== 'error') fail('失败路径应进入 error: ' + JSON.stringify(failResult))
-if (!String(failResult.error).includes('session: primary boom')) {
+if (!String(failResult.error).includes('primary boom')) {
 	fail('错误里应带上会话路由的真实原因: ' + failResult.error)
 }
 if (String(failResult.error).includes('deepseek-official')) {
@@ -477,45 +502,105 @@ if (String(failResult.error).includes('deepseek-official')) {
 }
 if (failRoutes.length !== 1) fail('默认只应尝试会话路由一次，实际 ' + failRoutes.length)
 
-// 显式配置兜底时才打第二条路由
-const fbRegistry = makeRegistry()
-const fbRoutes = []
-const fbRenames = []
-const fbCtx = {
-	...failCtx,
-	connection: fbRegistry.connection,
-	sessionTitle: { rename: (_session, title) => fbRenames.push(title) },
+// ---- 6e) DSH 0.4 迁移：旧的插件级路由配置必须被明确拒绝，并指出新位置
+for (const legacy of [
+	{ provider: 'p', model: 'm' },
+	{ fallbackProvider: 'fp', fallbackModel: 'fm' },
+	{ provider: 'only-provider' },
+]) {
+	const legacyRegistry = makeRegistry()
+	const legacyCtx = {
+		connection: legacyRegistry.connection,
+		effect: (fn) => { fn(); return () => {} },
+		sessions: { get: () => undefined },
+		sessionTitle: { rename: () => fail('旧配置不应激活成功') },
+		logger: { info: () => {}, warn: () => {} },
+		llm: {},
+	}
+	let legacyError = null
+	try {
+		module.apply(legacyCtx, legacy)
+	} catch (error) {
+		legacyError = error
+	}
+	if (legacyError === null) fail('旧插件路由配置应被拒绝: ' + JSON.stringify(legacy))
+	const message = String(legacyError?.message ?? legacyError)
+	if (!message.includes('auxiliary-model-session-title') || !message.includes('not supported')) {
+		fail('旧配置报错应指向 auxiliary-model-session-title: ' + message)
+	}
+	if (legacyRegistry.routes.size !== 0) fail('旧配置被拒绝时不应注册命名路由')
+}
+
+// ---- 6f) 官方槽决定模型：会话路由只作为 primary 候选；槽选辅助模型时照槽的结果执行
+const auxRegistry = makeRegistry()
+const auxCalls = []
+const auxRenames = []
+const auxSession = {
+	id: 'modern',
+	snapshotEvents: () => [
+		userEvent(1, '第一段需求'),
+		userEvent(2, '补充要求'),
+		toolEvent(3, 'bash'),
+		assistantEvent(4, '已经完成插件兼容性修复'),
+		toolEvent(5, 'read'),
+	],
+	requestHeader: () => ({ config: { provider: 'tx', model: 'deepseek-v4.1-flash' } }),
+	append: () => {},
+}
+const auxCtx = {
+	connection: auxRegistry.connection,
+	effect: (fn) => { fn(); return () => {} },
+	sessions: { get: (id) => (id === 'modern' ? auxSession : undefined) },
+	sessionTitle: {
+		get: () => ({ title: '旧标题', source: { kind: 'provider' } }),
+		rename: (_session, title) => auxRenames.push(title),
+	},
+	logger: { info: () => {}, warn: () => {} },
 	llm: {
+		__stubSlotResolve: async (primary) => {
+			auxCalls.push({ primary })
+			return {
+				route: { provider: 'aux-provider', model: 'aux-flash' },
+				requestedEffort: 'lowest',
+				configure: (controls) => ({ ...controls, reasoningEffort: 'lowest' }),
+			}
+		},
 		__stubTitleCall: (input) => {
-			const route = input.request.route
-			fbRoutes.push(route.provider)
-			if (route.provider === 'tx') throw new Error('primary down')
-			return { blocks: [{ type: 'text', text: '兜底标题' }], finish: { kind: 'stop' }, model: route }
+			auxCalls[auxCalls.length - 1].called = input
+			return { blocks: [{ type: 'text', text: '辅助标题' }], finish: { kind: 'stop' }, model: input.selection.route }
 		},
 	},
 }
-module.apply(fbCtx, { fallbackProvider: 'fp', fallbackModel: 'fm' })
-const fbRoute = fbRegistry.routes.get(ROUTE)
-if (fbRoute === undefined) fail('兜底路径 apply 没有注册路由')
-const fbStarted = await requestOn(fbRoute, 'POST', ROUTE, JSON.stringify({ sessionId: 'fail' }))
-let fbResult = null
+module.apply(auxCtx)
+const auxRoute = auxRegistry.routes.get(ROUTE)
+if (auxRoute === undefined) fail('辅助槽路径 apply 没有注册路由')
+const auxStarted = await requestOn(auxRoute, 'POST', ROUTE, JSON.stringify({ sessionId: 'modern' }))
+if (auxStarted.status !== 202 || typeof auxStarted.json.jobId !== 'string') {
+	fail('辅助槽路径 POST 应立刻返回 202 + jobId，实际 ' + JSON.stringify(auxStarted))
+}
+let auxDone = null
 for (let attempt = 0; attempt < 50; attempt += 1) {
-	const polled = await requestOn(fbRoute, 'GET', `${ROUTE}?jobId=${encodeURIComponent(fbStarted.json.jobId)}`)
-	if (polled.json.status !== 'running') {
-		fbResult = polled.json
+	const polledAux = await requestOn(auxRoute, 'GET', `${ROUTE}?jobId=${encodeURIComponent(auxStarted.json.jobId)}`)
+	if (polledAux.json.status === 'done' || polledAux.json.status === 'error') {
+		auxDone = polledAux.json
 		break
 	}
 	await new Promise((resolve) => setTimeout(resolve, 20))
 }
-if (fbResult?.status !== 'done' || fbResult.title !== '兜底标题') {
-	fail('显式兜底没有拿到标题: ' + JSON.stringify(fbResult))
+if (auxDone?.status !== 'done' || auxDone.title !== '辅助标题') {
+	fail('槽选定辅助模型时应按槽的结果完成命名: ' + JSON.stringify(auxDone))
 }
-if (fbRoutes.join(',') !== 'tx,fp') {
-	fail('显式兜底应依次尝试会话路由与兜底路由，实际 ' + fbRoutes.join(','))
+if (auxCalls.length !== 1) fail('应只调用一次槽，实际 ' + auxCalls.length)
+if (auxCalls[0].primary?.provider !== 'tx' || auxCalls[0].primary?.model !== 'deepseek-v4.1-flash') {
+	fail('插件应把会话当前路由作为 primary 候选交给槽: ' + JSON.stringify(auxCalls[0].primary))
 }
-if (fbRenames.length !== 1 || fbRenames[0] !== '兜底标题') {
-	fail('显式兜底改名不符: ' + JSON.stringify(fbRenames))
+if (auxCalls[0].called?.selection?.route?.provider !== 'aux-provider') {
+	fail('执行模型应由槽解析结果决定: ' + JSON.stringify(auxCalls[0].called?.selection?.route))
 }
+if (auxCalls[0].called?.request?.route?.provider !== 'tx') {
+	fail('request.route 仍应是会话当前路由（不是槽选出的路由）: ' + JSON.stringify(auxCalls[0].called?.request?.route))
+}
+if (auxRenames.length !== 1 || auxRenames[0] !== '辅助标题') fail('辅助槽路径改名不符: ' + JSON.stringify(auxRenames))
 
 // ---- 7) client half：错误文案映射与顶栏宽度上限（假 DOM + 假 react）
 const clientPath = join(dirname(target), 'client.js')
@@ -600,14 +685,14 @@ if (checkInstalled) {
 	const copies = []
 	try {
 		for (const name of readdirSync(profilesRoot)) {
-			const dir = join(profilesRoot, name, 'node_modules', 'dsh-session-namer')
+			const dir = join(profilesRoot, name, 'node_modules', 'dsh-session-renamer')
 			if (existsSync(join(dir, 'lib', 'index.js'))) copies.push({ name, dir })
 		}
 	} catch {
 		// profiles 目录不存在：按"没有安装副本"处理
 	}
 	if (copies.length === 0) {
-		skip('在 ' + profilesRoot + ' 下没有找到 dsh-session-namer 的安装副本')
+		skip('在 ' + profilesRoot + ' 下没有找到 dsh-session-renamer 的安装副本')
 	} else {
 		for (const copy of copies) {
 			for (const file of files) {
@@ -620,5 +705,5 @@ if (checkInstalled) {
 	}
 }
 
-console.log('[ok] 消息采集、字节裁剪、标题收窄、共享 /api Fetch 路由、POST->jobId->轮询流程、新版共享策略、client 文案映射全部通过')
+console.log('[ok] 消息采集、字节裁剪、标题收窄、共享 /api Fetch 路由、POST->jobId->轮询流程、0.4 标题模型槽、client 文案映射全部通过')
 console.log('     ' + target)
