@@ -152,3 +152,8 @@ node selftest-session-namer.mjs --installed   # 额外把构建产物与 profile
   `selftest --installed` 逐字节比对，也避免 pnpm 的 link 语义在 profile 重装时改变解析路径。
   以后在该 profile 跑 `pnpm install` 可能清掉它，重跑安装脚本即可。
   （`@deepseek-ai/*` 由宿主 Loader 解析，与是否软链无关。）
+
+## 文档
+
+- 需求：[需求.md](需求.md)
+- 项目规矩：[AGENTS.md](AGENTS.md)

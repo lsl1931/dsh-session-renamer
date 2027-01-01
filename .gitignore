@@ -19,7 +19,6 @@ _*
 .trellis/
 .agents/
 .dsh/
-AGENTS.md
 .gitattributes
 .tmp-*
 .diag*
